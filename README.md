@@ -34,6 +34,36 @@ DeltaNet 层的细节（`ModelConfig` 里可改）：
 - `dn_qk_activation: silu`、`dn_qk_norm: l2`：q/k 先做 SiLU 再 L2 归一化。
 - `dn_allow_neg_eigval: false`：对应 negative-eigenvalue 那篇的扩展，默认关。
 
+### 切换到 KDA（`attn_impl: kda`）
+
+同一套训练框架也支持 **Kimi Delta Attention**（`fla.layers.kda.KimiDeltaAttention`）：
+
+```yaml
+model:
+  attn_impl: kda
+  kda_expand_v: 1.0     # value 维不扩张
+  kda_head_dim: 0       # 0 = dim // n_heads
+```
+
+```bash
+CONFIG=configs/kda_0.4b.yaml OUT=/data/qpl/delta_net/runs/kda_0.4b \
+  bash run_train.sh --micro-batch-size 16
+```
+
+KDA 与 DeltaNet 的结构差异：遗忘门是 **per-key-dim**（每个 head 的每个 key 维度一个衰减），
+而不是 GDN 的 per-head 标量；输出门被融合进 chunk kernel，**无法关闭**。
+
+`configs/kda_0.4b.yaml` 与 delta_net 配置的差别只有三处：
+
+| 项 | delta_net | KDA |
+|---|---|---|
+| `attn_impl` | `delta_net` | `kda` |
+| `weight_decay_muon` | 0.1 | **0.01** |
+| `weight_decay_embed` | 0.01 | **0.001** |
+| 训练精度 | bf16 主权重 | **fp32 主权重 + bf16 autocast** |
+
+（`weight_decay_head = 0.01`、`weight_decay_other = 0.0` 两者相同；checkpoint 都存 bf16。）
+
 ## 二、训练配置（与 delta_net.md 一致）
 
 | 项目 | 取值 |

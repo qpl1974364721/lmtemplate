@@ -1,0 +1,88 @@
+# =============================================================================
+# 0.4B KDA (Kimi Delta Attention) —— 训练配置
+#
+# 架构与训练框架与 delta_net 分支一致，只替换 token mixer：
+#   attn_impl: kda  ->  fla.layers.kda.KimiDeltaAttention
+#   24 层 / hidden 1024 / 8 头 / head_dim 128 / expand_v 1 / SwiGLU
+#
+# 与 delta_net_0.4b.yaml 的差异只有三处：
+#   1. attn_impl: kda（KDA 的遗忘门 + 输出门都融合在 chunk kernel 里，不可关）
+#   2. 分组 weight decay，按 lmtemplate 给的 KDA 配方：
+#        embedding      0.001   （delta_net 是 0.01）
+#        unembedding    0.01    （相同）
+#        hidden_2d      0.01    （delta_net 是 0.1）
+#        hidden_1d/norm 0.0     （相同）
+#   3. 精度：fp32 主权重 + bf16 autocast（训练），checkpoint 存 bf16
+#        （= delta_net 的 v2/v4 组合：训练用 fp32，最终权重 1.6 GiB 的 bf16）
+# =============================================================================
+
+model:
+  vocab_size: 32000
+  n_layers: 24
+  dim: 1024
+  n_heads: 8
+  expand_ratio: 4
+  norm_eps: 1.0e-5
+  tie_word_embeddings: false
+  attn_impl: kda
+
+  # KDA 内核（fla.layers.kda.KimiDeltaAttention）
+  kda_expand_v: 1.0         # value 维不扩张：num_heads * head_dim = 1024
+  kda_head_dim: 0           # 0 = dim // n_heads = 128
+  kda_use_short_conv: true  # q/k/v 上的短卷积，和 DeltaNet 一致
+  kda_conv_size: 4
+
+training:
+  tokens: 20000000000        # 实际训练 token 数
+  # 余弦衰减视界 40B：跑满 20B 就停，此时 lr 约为峰值的 50%。
+  # 与 lmtemplate 的 --optimize-tokens 40 口径一致。
+  schedule_tokens: 40000000000
+  seq_len: 2048
+  # 0.5M tokens/batch = 2^19，= 256 条 2048 序列
+  global_batch_tokens: 524288
+  # 每卡每次 forward 的序列数
+  micro_batch_size: 16
+
+  lr_embed: 0.2              # AdamW，输入 embedding
+  lr_hidden: 0.02            # Muon，所有 2-D 隐层矩阵
+  lr_head: 0.002             # AdamW，lm_head（unembedding）
+
+  warmup_ratio: 0.005        # 相对于 schedule_tokens 的步数
+  min_lr_ratio: 0.001        # cosine 衰减到峰值 lr 的 0.1%
+
+  # 分组权重衰减（KDA 配方，见文件头）
+  weight_decay_muon: 0.01    # Muon，所有 2-D 隐层矩阵
+  weight_decay_embed: 0.001  # AdamW，输入 embedding
+  weight_decay_head: 0.01    # AdamW，lm_head
+  weight_decay_other: 0.0    # AdamW，norm gain / 短卷积 kernel
+
+  # 精度：fp32 主权重 + bf16 autocast（经典 AMP）。
+  # 参数/梯度/优化器状态都是 fp32，只有前向矩阵乘走 bf16。
+  param_dtype: fp32
+
+  # 初始化：PyTorch 默认（lmtemplate 不做自定义初始化）
+  init_std: 0.0
+  # 存储精度：checkpoint 里权重和优化器状态存 bf16，约 1.6 GiB；
+  # 训练本身是 fp32，续跑时自动转回 fp32。
+  save_dtype: bf16
+  adam_beta1: 0.9
+  adam_beta2: 0.95
+  muon_momentum: 0.95
+  muon_ns_steps: 5
+
+  seed: 1337
+  log_every: 10
+  save_every: 500            # 每 500 步存一次（≈2.6 亿 tokens）
+  keep_last: 3               # 只保留最近 3 个 checkpoint
+  eval_every: 1000           # 每 1000 步在验证集上算一次 loss（0 = 关闭）
+  eval_batches: 20           # 每次验证的 batch 数
+
+# 训练时在线 tokenize：指到存放 parquet 的目录
+data:
+  source: /nas/datasets/karpathy--fineweb-edu-100b
+  tokenizer: ./tokenizer
+  val_files: 20            # 最后 20 个 parquet 文件留作验证集（不参与训练）
+  val_tokens: 10000000     # 启动时把这么多 token 编码进内存作为验证集
+  batch_docs: 256          # 每次编码多少篇文档
+  # 文档分隔：每篇前加 BOS（Llama-2 的 bos_token_id=1），与 delta_net 一致
+  bos_id: 1

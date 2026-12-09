@@ -62,7 +62,7 @@ class ModelConfig:
     # the other branches of this repo / the checkpoints already on the cluster).
     tie_word_embeddings: bool = False
 
-    # Token mixer. Only "delta_net" is implemented in this branch.
+    # Token mixer: "delta_net" (fla DeltaNet) 或 "kda" (fla KimiDeltaAttention).
     attn_impl: str = "delta_net"
 
     # --- DeltaNet hyper-parameters (fla.layers.delta_net.DeltaNet) ----------
@@ -75,6 +75,12 @@ class ModelConfig:
     dn_allow_neg_eigval: bool = False
     dn_qk_activation: str = "silu"
     dn_qk_norm: str = "l2"
+
+    # --- KDA hyper-parameters (fla.layers.kda.KimiDeltaAttention) -----------
+    kda_expand_v: float = 1.0
+    kda_head_dim: int = 0           # 0 -> dim // n_heads
+    kda_use_short_conv: bool = True
+    kda_conv_size: int = 4
 
     @property
     def head_dim(self) -> int:
@@ -102,32 +108,55 @@ class ModelOutput:
 
 def _build_token_mixer(config: ModelConfig, layer_idx: int) -> nn.Module:
     """Instantiate the token mixer described by ``config.attn_impl``."""
-    if config.attn_impl != "delta_net":
-        raise ValueError(
-            f"Unknown attn_impl: {config.attn_impl!r}. This branch only ships "
-            "'delta_net'."
+    impl = config.attn_impl
+
+    if impl == "delta_net":
+        # Imported lazily so that importing this module does not require
+        # triton/fla kernels to be available (e.g. for parameter counting).
+        from fla.layers.delta_net import DeltaNet
+
+        return DeltaNet(
+            mode=config.dn_mode,
+            hidden_size=config.dim,
+            expand_k=config.dn_expand_k,
+            expand_v=config.dn_expand_v,
+            num_heads=config.n_heads,
+            use_beta=True,
+            use_gate=config.dn_use_gate,
+            use_short_conv=config.dn_use_short_conv,
+            conv_size=config.dn_conv_size,
+            conv_bias=False,
+            allow_neg_eigval=config.dn_allow_neg_eigval,
+            layer_idx=layer_idx,
+            qk_activation=config.dn_qk_activation,
+            qk_norm=config.dn_qk_norm,
+            norm_eps=config.norm_eps,
         )
 
-    # Imported lazily so that importing this module does not require triton/fla
-    # kernels to be available (e.g. for parameter counting or config checks).
-    from fla.layers.delta_net import DeltaNet
+    if impl == "kda":
+        # KDA = delta rule + per-key-dim forgetting gate; the output gate is
+        # fused into the chunk kernel so it cannot be disabled (same as the
+        # upstream KimiDeltaAttention).  Signature verified against
+        # fla/layers/kda.py: forward(hidden_states, attention_mask=None,
+        # past_key_values=None, use_cache=False, ...) -> (o, None, cache).
+        from fla.layers.kda import KimiDeltaAttention
 
-    return DeltaNet(
-        mode=config.dn_mode,
-        hidden_size=config.dim,
-        expand_k=config.dn_expand_k,
-        expand_v=config.dn_expand_v,
-        num_heads=config.n_heads,
-        use_beta=True,
-        use_gate=config.dn_use_gate,
-        use_short_conv=config.dn_use_short_conv,
-        conv_size=config.dn_conv_size,
-        conv_bias=False,
-        allow_neg_eigval=config.dn_allow_neg_eigval,
-        layer_idx=layer_idx,
-        qk_activation=config.dn_qk_activation,
-        qk_norm=config.dn_qk_norm,
-        norm_eps=config.norm_eps,
+        head_dim = config.kda_head_dim or (config.dim // config.n_heads)
+        return KimiDeltaAttention(
+            hidden_size=config.dim,
+            expand_v=config.kda_expand_v,
+            head_dim=head_dim,
+            num_heads=config.n_heads,
+            mode="chunk",
+            use_short_conv=config.kda_use_short_conv,
+            conv_size=config.kda_conv_size,
+            conv_bias=False,
+            layer_idx=layer_idx,
+            norm_eps=config.norm_eps,
+        )
+
+    raise ValueError(
+        f"Unknown attn_impl: {impl!r}. This branch ships 'delta_net' and 'kda'."
     )
 
 
