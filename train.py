@@ -18,6 +18,14 @@ pending tokens).  ``--resume auto`` restores weights *and* stream position, so a
 resumed run fast-forwards through the parquet files it already consumed
 (decode only, no re-tokenisation) and continues exactly where it stopped.
 
+NaN forensics: on the first non-finite loss/gradient -- or when the optimizer
+turns finite gradients into NaN weights -- the run writes a snapshot under
+``<out-dir>/nan_dump/`` (pre-trigger weights, every rank's triggering batch,
+RNG states, data-stream position, meta) and aborts.  The saved
+``nan_ckpt_<step>.pt`` is a normal, resumable checkpoint, so a failure costs
+one step instead of thousands; the batches + RNG let the NaN be replayed
+offline.  ``--nan-action skip`` keeps the old "skip the bad step" behaviour.
+
 LR schedule: ``tokens`` is how long we actually train, while ``schedule_tokens``
 is the horizon the cosine decay is stretched over -- e.g. train 20B but decay as
 if 40B, which stops at ~55% of peak lr.
@@ -179,6 +187,13 @@ def parse_args(argv=None) -> argparse.Namespace:
                    choices=["online", "offline", "disabled"],
                    help="wandb mode; default follows WANDB_MODE (offline works without internet)")
     p.add_argument("--seed", type=int, default=None)
+    p.add_argument("--nan-action", choices=["abort", "skip"], default="abort",
+                   help="出现非有限值时的动作：abort=存现场后退出（默认，便于定位）；"
+                        "skip=跳过该步继续（连续 5 步仍会中止）")
+    p.add_argument("--nan-dump-dir", type=str, default=None,
+                   help="NaN/Inf 现场写到哪个目录；默认 <out-dir>/nan_dump")
+    p.add_argument("--nan-dump-optimizer", action="store_true",
+                   help="现场里连优化器状态一起存（+约 1.6 GiB，一般不需要）")
 
     args = p.parse_args(argv)
 
@@ -488,6 +503,104 @@ def gather_stream_states(stream, world_size: int):
     return [local]
 
 
+def dump_nan_snapshot(*, dump_dir, kind, step, loss, gnorm, raw_model, muon, adamw,
+                      model_cfg, cfg, batches, stream, tokenizer_sig,
+                      rank, world_size, out_dir=None, save_optimizer=False):
+    """把 NaN/Inf 触发点的现场存盘，返回目录路径；调用方随后中止训练。
+
+    目录结构::
+
+        <dump_dir>/step_0006530_loss/
+        ├── nan_ckpt_0006530.pt   # 触发**之前**的权重 + 优化器 + 数据流位置
+        │                         #   （数学上等于最后一个好 checkpoint，可直接 --resume）
+        │                         #   同一文件系统上还会硬链接到 <out-dir>/ckpt_0006530.pt，
+        │                         #   让 --resume auto 能自动接上
+        ├── batch_rank0.pt        # 本 rank 这一步累积的 batch，离线重放可复现 NaN
+        ├── batch_rank1.pt
+        ├── stream_rank0.json     # 每个 rank 的数据流位置
+        ├── rng.pt                # python / numpy / torch / cuda 的 RNG 状态
+        └── meta.json             # step / kind / loss / gnorm / 配置摘要
+
+    所有 rank 都必须调用（内部有 all_gather 和 barrier）：触发判定是在
+    all_reduce 之后做的，所以各卡会同时进来，不会有一个 rank 先退出导致死锁。
+    """
+    root = os.path.join(dump_dir, f"step_{step:07d}_{kind}")
+    os.makedirs(root, exist_ok=True)
+
+    params_ok = model_is_finite(raw_model)
+
+    # 每个 rank 存自己的触发 batch（重放这些 batch 就能重新造出 NaN）
+    try:
+        torch.save([b.detach().cpu() for b in batches],
+                   os.path.join(root, f"batch_rank{rank}.pt"))
+    except Exception as exc:  # noqa: BLE001
+        print(f"[nan] rank{rank} 保存 batch 失败: {exc}", flush=True)
+
+    if stream is not None:
+        try:
+            with open(os.path.join(root, f"stream_rank{rank}.json"),
+                      "w", encoding="utf-8") as f:
+                json.dump(stream.state_dict(), f, ensure_ascii=False)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[nan] rank{rank} 保存数据流位置失败: {exc}", flush=True)
+
+    # 集合通信：rank 0 的 checkpoint 里要带上所有 rank 的数据流位置
+    states = gather_stream_states(stream, world_size)
+
+    if rank == 0:
+        try:
+            if params_ok:
+                ckpt_path = os.path.join(root, f"nan_ckpt_{step:07d}.pt")
+                save_checkpoint(ckpt_path, step, raw_model, muon, adamw, model_cfg, cfg,
+                                stream_states=states, tokenizer_sig=tokenizer_sig)
+                print(f"[nan] 触发前的权重已保存（可直接 --resume）: {ckpt_path}", flush=True)
+                # 再在 run 目录放一个硬链接（同一文件系统上零开销），
+                # 这样重启时 --resume auto 会直接挑中它。
+                if out_dir:
+                    link = os.path.join(out_dir, f"ckpt_{step:07d}.pt")
+                    try:
+                        if not os.path.exists(link):
+                            os.link(ckpt_path, link)
+                        print(f"[nan] 已链接到 {link}（--resume auto 会自动接上）", flush=True)
+                    except OSError as exc:  # 跨文件系统等情况，保留 dump 里的那份即可
+                        print(f"[nan] 未能链接到 run 目录（{exc}），请手动 --resume {ckpt_path}",
+                              flush=True)
+                if save_optimizer:
+                    torch.save({"muon": muon.state_dict(), "adamw": adamw.state_dict()},
+                               os.path.join(root, "optimizer.pt"))
+            else:
+                # 优化器已经把权重写坏了：存一份取证用，不能续跑
+                torch.save({"step": step, "model": raw_model.state_dict()},
+                           os.path.join(root, f"broken_model_{step:07d}.pt"))
+                print("[nan] 权重已含 NaN，存 broken_model 供取证（不可续跑）", flush=True)
+
+            meta = dict(
+                step=step, kind=kind, loss=loss, grad_norm=gnorm,
+                params_all_finite=params_ok,
+                timestamp=time.strftime("%Y-%m-%d %H:%M:%S"),
+                world_size=world_size,
+                seq_len=cfg.get("seq_len"), micro_batch_size=cfg.get("micro_batch_size"),
+                global_batch_tokens=cfg.get("global_batch_tokens"),
+                model_config=model_cfg.to_dict(),
+                train_config={k: v for k, v in cfg.items() if not isinstance(v, dict)},
+            )
+            with open(os.path.join(root, "meta.json"), "w", encoding="utf-8") as f:
+                json.dump(meta, f, ensure_ascii=False, indent=2, default=str)
+
+            torch.save(dict(
+                python=random.getstate(),
+                numpy=np.random.get_state(),
+                torch=torch.get_rng_state(),
+                cuda=torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+            ), os.path.join(root, "rng.pt"))
+        except Exception as exc:  # noqa: BLE001 - 现场存不下也不能把其他 rank 晾在 barrier 上
+            print(f"[nan] rank0 保存现场失败: {exc}", flush=True)
+
+    if world_size > 1 and dist.is_available() and dist.is_initialized():
+        dist.barrier()
+    return root
+
+
 def find_latest_ckpt(out_dir: str):
     files = glob.glob(os.path.join(out_dir, "ckpt_*.pt"))
     if not files:
@@ -547,6 +660,9 @@ def main(argv=None):
         raise RuntimeError("DeltaNet uses triton kernels from `fla`; a CUDA device is required.")
 
     os.makedirs(args.out_dir, exist_ok=True)
+    # NaN/Inf 现场目录：默认放在 run 目录下，不占用 checkpoint 的名字空间
+    nan_dump_dir = args.nan_dump_dir or os.path.join(args.out_dir, "nan_dump")
+    nan_action = args.nan_action
 
     seq_len = cfg["seq_len"]
     total_steps = cfg["tokens"] // cfg["global_batch_tokens"]
@@ -751,12 +867,14 @@ def main(argv=None):
         adamw.zero_grad(set_to_none=True)
 
         step_loss = 0.0
+        step_batches = []   # 触发 NaN 时用来离线复现的原始 batch（每步 ~2 MB）
         for _ in range(accum):
             if stream is None:
                 batch = torch.randint(0, cfg["vocab_size"], (micro, seq_len + 1), dtype=torch.int64)
             else:
                 batch = stream.next_batch(micro, seq_len)
             batch = batch.to(device, non_blocking=True)
+            step_batches.append(batch)
             x, y = batch[:, :-1], batch[:, 1:]
 
             with torch.autocast("cuda", dtype=torch.bfloat16):
@@ -775,40 +893,72 @@ def main(argv=None):
         if will_log:
             grad_norm, param_norm = grad_and_param_norms(raw_model)
 
-        # ---- NaN/Inf 护栏 ---------------------------------------------------
+        # ---- NaN/Inf 护栏 + 现场保存 ----------------------------------------
         # clip_grad_norm_(max_norm=inf) 只求全局梯度范数、不做任何裁剪，配方不变。
-        # 一旦出现非有限值：跳过这一步的更新，并清掉 Muon 动量 —— inf 留在
-        # momentum_buffer 里会永远产出 NaN，一步事故就会毁掉整个 run。
         total_gnorm = torch.nn.utils.clip_grad_norm_(
             list(raw_model.parameters()), float("inf"))
-        # 是否跳过更新必须是**所有 rank 一致**的决定，否则各卡权重会分叉。
-        # 梯度已经过 DDP all-reduce，total_gnorm 天然一致；再把本地的 loss 有限性
-        # 一起 MIN 一下，确保任何一张卡出问题都是全体一起跳。
-        ok = 1.0 if (math.isfinite(step_loss) and bool(torch.isfinite(total_gnorm))) else 0.0
+
+        # 判定必须**所有 rank 一致**，否则各卡权重会分叉。一次 all_reduce 同时合并：
+        #   ok   —— MIN
+        #   code —— 对 -code 取 MIN 等价于对 code 取 MAX
+        # code: 0=正常 1=loss 非有限 2=梯度非有限
+        local_code = 0.0
+        if not math.isfinite(step_loss):
+            local_code = 1.0
+        elif not bool(torch.isfinite(total_gnorm)):
+            local_code = 2.0
+        ok = 1.0 if local_code == 0.0 else 0.0
+        code = local_code
         if dist.is_available() and dist.is_initialized():
-            flag = torch.tensor([ok], device=device)
+            flag = torch.tensor([ok, -local_code], device=device)
             dist.all_reduce(flag, op=dist.ReduceOp.MIN)
-            ok = float(flag.item())
+            ok, code = float(flag[0]), -float(flag[1])
         finite_step = ok > 0.5
+
         if finite_step:
             bad_streak = 0
             muon.step()
             adamw.step()
+            # 兜底：有限梯度也可能被优化器写成 NaN 权重（例如 Muon 的 Newton-Schulz
+            # 发散）。这种情况跳过更新已经救不回来，直接存现场并中止。
+            if not model_is_finite(raw_model):
+                root = dump_nan_snapshot(
+                    dump_dir=nan_dump_dir, kind="weight", step=step + 1,
+                    loss=step_loss, gnorm=float(total_gnorm),
+                    raw_model=raw_model, muon=muon, adamw=adamw,
+                    model_cfg=model_cfg, cfg=cfg, batches=step_batches,
+                    stream=stream, tokenizer_sig=tok_sig, rank=rank,
+                    world_size=world_size, out_dir=args.out_dir,
+                    save_optimizer=args.nan_dump_optimizer)
+                raise SystemExit(
+                    f"[nan] step {step + 1}: 优化器产生了非有限权重，现场已存到 {root}\n"
+                    "      权重已被写坏，dump 里的 broken_model 只能用于取证，不能续跑。")
         else:
             bad_streak += 1
-            print(f"[nan] step {step + 1}: loss={step_loss} "
-                  f"gnorm={float(total_gnorm)} -> skip update "
-                  f"(bad_streak={bad_streak})", flush=True)
+            reason = "loss" if code == 1 else "grad"
+            print(f"[nan] step {step + 1}: {reason} 非有限 "
+                  f"(loss={step_loss}, gnorm={float(total_gnorm)}, "
+                  f"bad_streak={bad_streak})", flush=True)
+            # 先存现场：此时权重和优化器状态都还是触发**之前**的，可直接续跑。
+            if nan_action == "abort" or bad_streak >= 5:
+                root = dump_nan_snapshot(
+                    dump_dir=nan_dump_dir, kind=reason, step=step + 1,
+                    loss=step_loss, gnorm=float(total_gnorm),
+                    raw_model=raw_model, muon=muon, adamw=adamw,
+                    model_cfg=model_cfg, cfg=cfg, batches=step_batches,
+                    stream=stream, tokenizer_sig=tok_sig, rank=rank,
+                    world_size=world_size, out_dir=args.out_dir,
+                    save_optimizer=args.nan_dump_optimizer)
+                raise SystemExit(
+                    f"[nan] step {step + 1}: {reason} 非有限，现场已存到 {root}\n"
+                    f"      权重是触发前的（最后一个好状态），可 --resume {root}/nan_ckpt_*.pt 继续。")
+            # skip 模式：清掉梯度和 Muon 动量后继续（inf 留在 buffer 里会永远产出 NaN）
             muon.zero_grad(set_to_none=True)
             adamw.zero_grad(set_to_none=True)
             for st in muon.state.values():
                 buf = st.get("momentum_buffer")
                 if buf is not None:
                     buf.zero_()
-            if bad_streak >= 5:
-                raise SystemExit(
-                    "[nan] 连续 5 步出现非有限值，主动停止，避免继续空转烧卡；"
-                    "请从最近一个有限 checkpoint 恢复。")
 
         completed_step = step + 1
         tokens_done = completed_step * cfg["global_batch_tokens"]
