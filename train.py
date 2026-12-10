@@ -330,6 +330,15 @@ def grad_and_param_norms(model) -> tuple[float, float]:
     return float(g2.sqrt().item()), float(p2.sqrt().item())
 
 
+@torch.no_grad()
+def model_is_finite(model) -> bool:
+    """True when every parameter is finite (used to refuse saving a NaN ckpt)."""
+    for p in model.parameters():
+        if not bool(torch.isfinite(p.detach()).all()):
+            return False
+    return True
+
+
 # ---------------------------------------------------------------------------
 # optimizers
 # ---------------------------------------------------------------------------
@@ -730,6 +739,7 @@ def main(argv=None):
 
     model.train()
     completed_step = start_step
+    bad_streak = 0
     for step in range(start_step, total_steps):
         if _STOP:
             break
@@ -765,8 +775,40 @@ def main(argv=None):
         if will_log:
             grad_norm, param_norm = grad_and_param_norms(raw_model)
 
-        muon.step()
-        adamw.step()
+        # ---- NaN/Inf 护栏 ---------------------------------------------------
+        # clip_grad_norm_(max_norm=inf) 只求全局梯度范数、不做任何裁剪，配方不变。
+        # 一旦出现非有限值：跳过这一步的更新，并清掉 Muon 动量 —— inf 留在
+        # momentum_buffer 里会永远产出 NaN，一步事故就会毁掉整个 run。
+        total_gnorm = torch.nn.utils.clip_grad_norm_(
+            list(raw_model.parameters()), float("inf"))
+        # 是否跳过更新必须是**所有 rank 一致**的决定，否则各卡权重会分叉。
+        # 梯度已经过 DDP all-reduce，total_gnorm 天然一致；再把本地的 loss 有限性
+        # 一起 MIN 一下，确保任何一张卡出问题都是全体一起跳。
+        ok = 1.0 if (math.isfinite(step_loss) and bool(torch.isfinite(total_gnorm))) else 0.0
+        if dist.is_available() and dist.is_initialized():
+            flag = torch.tensor([ok], device=device)
+            dist.all_reduce(flag, op=dist.ReduceOp.MIN)
+            ok = float(flag.item())
+        finite_step = ok > 0.5
+        if finite_step:
+            bad_streak = 0
+            muon.step()
+            adamw.step()
+        else:
+            bad_streak += 1
+            print(f"[nan] step {step + 1}: loss={step_loss} "
+                  f"gnorm={float(total_gnorm)} -> skip update "
+                  f"(bad_streak={bad_streak})", flush=True)
+            muon.zero_grad(set_to_none=True)
+            adamw.zero_grad(set_to_none=True)
+            for st in muon.state.values():
+                buf = st.get("momentum_buffer")
+                if buf is not None:
+                    buf.zero_()
+            if bad_streak >= 5:
+                raise SystemExit(
+                    "[nan] 连续 5 步出现非有限值，主动停止，避免继续空转烧卡；"
+                    "请从最近一个有限 checkpoint 恢复。")
 
         completed_step = step + 1
         tokens_done = completed_step * cfg["global_batch_tokens"]
@@ -779,13 +821,20 @@ def main(argv=None):
             remaining = total_tokens_target - tokens_done
             eta_h = remaining / tok_s / 3600 if tok_s > 0 else float("inf")
             lr_now = muon.param_groups[0]["lr"]
+            # KDA 的门控参数：漂到 ~85 就会让 gate 的 chunk cumsum 溢出 fp32，
+            # 盯住它就能在 NaN 之前发现问题。
+            alog_max = max((p.detach().abs().max().item()
+                            for n, p in raw_model.named_parameters()
+                            if n.endswith("A_log")), default=0.0)
             msg = (f"[step {completed_step}/{total_steps}] loss {step_loss:.4f} | lr {lr_now:.4e} | "
-                   f"gnorm {grad_norm:.3f} | pnorm {param_norm:.2f} | "
+                   f"gnorm {grad_norm:.3f} | pnorm {param_norm:.2f} | A {alog_max:.2f} | "
                    f"{tok_s/1e3:.0f}k tok/s | {tokens_done/1e9:.2f}B | "
                    f"elapsed {elapsed/3600:.2f}h | eta {eta_h:.2f}h")
             print(msg, flush=True)
             log_file.write(json.dumps(dict(step=completed_step, loss=step_loss, lr=lr_now,
                                            grad_norm=grad_norm, param_norm=param_norm,
+                                           alog_max=alog_max,
+                                           skipped=0 if finite_step else 1,
                                            tokens=tokens_done, tok_per_s=tok_s,
                                            elapsed_s=elapsed), ensure_ascii=False) + "\n")
             log_file.flush()
@@ -794,6 +843,7 @@ def main(argv=None):
                     wandb_run.log({"train/loss": step_loss, "train/lr": lr_now,
                                    "train/grad_norm": grad_norm,
                                    "train/param_norm": param_norm,
+                                   "train/A_log_max": alog_max,
                                    "train/tok_per_s": tok_s,
                                    "train/tokens_B": tokens_done / 1e9,
                                    "train/elapsed_h": elapsed / 3600},
@@ -817,16 +867,20 @@ def main(argv=None):
                     except Exception:  # noqa: BLE001
                         pass
 
-        if completed_step % cfg["save_every"] == 0 and completed_step > start_step:
+        if completed_step % cfg["save_every"] == 0 and completed_step > start_step and finite_step:
             if world_size > 1:
                 dist.barrier()
             states = gather_stream_states(stream, world_size)
             if main_proc:
-                path = os.path.join(args.out_dir, f"ckpt_{completed_step:07d}.pt")
-                save_checkpoint(path, completed_step, raw_model, muon, adamw, model_cfg, cfg,
-                                stream_states=states, tokenizer_sig=tok_sig)
-                prune_checkpoints(args.out_dir, cfg["keep_last"])
-                print(f"[ckpt] saved {path} ({os.path.getsize(path)/2**30:.2f} GiB)", flush=True)
+                if model_is_finite(raw_model):
+                    path = os.path.join(args.out_dir, f"ckpt_{completed_step:07d}.pt")
+                    save_checkpoint(path, completed_step, raw_model, muon, adamw, model_cfg, cfg,
+                                    stream_states=states, tokenizer_sig=tok_sig)
+                    prune_checkpoints(args.out_dir, cfg["keep_last"])
+                    print(f"[ckpt] saved {path} ({os.path.getsize(path)/2**30:.2f} GiB)", flush=True)
+                else:
+                    print(f"[ckpt] step {completed_step}: model has non-finite params, "
+                          "skip saving (keep the last good checkpoint)", flush=True)
             if world_size > 1:
                 dist.barrier()
 
@@ -853,13 +907,17 @@ def main(argv=None):
         dist.barrier()
     states = gather_stream_states(stream, world_size)
     if main_proc:
-        path = os.path.join(args.out_dir, f"ckpt_{completed_step:07d}.pt")
-        save_checkpoint(path, completed_step, raw_model, muon, adamw, model_cfg, cfg,
-                        stream_states=states, tokenizer_sig=tok_sig)
-        prune_checkpoints(args.out_dir, cfg["keep_last"])
-        print(f"[done] saved {path} ({os.path.getsize(path)/2**30:.2f} GiB) after "
-              f"{completed_step} steps ({completed_step*cfg['global_batch_tokens']/1e9:.2f}B tokens)",
-              flush=True)
+        if model_is_finite(raw_model):
+            path = os.path.join(args.out_dir, f"ckpt_{completed_step:07d}.pt")
+            save_checkpoint(path, completed_step, raw_model, muon, adamw, model_cfg, cfg,
+                            stream_states=states, tokenizer_sig=tok_sig)
+            prune_checkpoints(args.out_dir, cfg["keep_last"])
+            print(f"[done] saved {path} ({os.path.getsize(path)/2**30:.2f} GiB) after "
+                  f"{completed_step} steps ({completed_step*cfg['global_batch_tokens']/1e9:.2f}B tokens)",
+                  flush=True)
+        else:
+            print(f"[done] step {completed_step}: model has non-finite params, "
+                  "skip final checkpoint (the last good one is kept)", flush=True)
         log_file.close()
 
     if wandb_run is not None:

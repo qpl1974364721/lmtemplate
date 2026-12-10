@@ -31,6 +31,12 @@ model:
   kda_head_dim: 0           # 0 = dim // n_heads = 128
   kda_use_short_conv: true  # q/k/v 上的短卷积，和 DeltaNet 一致
   kda_conv_size: 4
+  # 门控上界：默认 A_log 无界，gate = -exp(A_log)*softplus(...)，A_log 漂到 ~85
+  # 后 chunk 内 cumsum 溢出 fp32，一步 NaN 就毁掉整个 run（v1 实测 6530 步炸）。
+  # safe_gate 把 gate 改成 lower_bound*sigmoid(exp(A_log)*(g+dt_bias))，
+  # 天然落在 [-5, 0)，永不溢出，且开 M=16 TensorCore 更快。
+  kda_safe_gate: true
+  kda_lower_bound: -5.0     # 每步衰减最小 exp(-5)≈0.0067；官方推荐值
 
 training:
   tokens: 20000000000        # 实际训练 token 数

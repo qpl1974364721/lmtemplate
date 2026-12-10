@@ -81,6 +81,14 @@ class ModelConfig:
     kda_head_dim: int = 0           # 0 -> dim // n_heads
     kda_use_short_conv: bool = True
     kda_conv_size: int = 4
+    # 门控上界：KDA 的 gate = -exp(A_log) * softplus(...)，A_log 无上界，
+    # 漂到 ~85 后 chunk 内 cumsum 会溢出 fp32，一步 NaN 就毁掉整个 run。
+    # safe_gate=True 时 gate 变成 lower_bound * sigmoid(exp(A_log)*(g+dt_bias))，
+    # 天然落在 [lower_bound, 0)，永远不会溢出（还顺带开 M=16 TensorCore）。
+    # 默认 False 是为了向后兼容：老 checkpoint 的 model_config 里没有这个键，
+    # 取默认值时必须仍然按老公式重建，否则 eval 会静默算错。新 run 由 yaml 打开。
+    kda_safe_gate: bool = False
+    kda_lower_bound: float = -5.0   # 每步衰减最小 exp(-5)≈0.0067，对质量影响可忽略
 
     @property
     def head_dim(self) -> int:
@@ -142,6 +150,21 @@ def _build_token_mixer(config: ModelConfig, layer_idx: int) -> nn.Module:
         from fla.layers.kda import KimiDeltaAttention
 
         head_dim = config.kda_head_dim or (config.dim // config.n_heads)
+        # 只有显式开启时才传 safe_gate/lower_bound：老版本 fla 的
+        # KimiDeltaAttention 没有这两个参数（签名里带 **kwargs，会静默吞掉），
+        # 所以这里先检查签名，避免"配了却没生效"。
+        gate_kwargs = {}
+        if config.kda_safe_gate:
+            import inspect
+
+            params = inspect.signature(KimiDeltaAttention.__init__).parameters
+            if "safe_gate" not in params or "lower_bound" not in params:
+                raise RuntimeError(
+                    "当前 fla 的 KimiDeltaAttention 不支持 safe_gate/lower_bound；"
+                    "请升级 flash-linear-attention>=0.5.2，"
+                    "或在 optimizer.step() 之后手动 clamp A_log（见 README）。")
+            gate_kwargs = dict(safe_gate=True, lower_bound=config.kda_lower_bound)
+
         return KimiDeltaAttention(
             hidden_size=config.dim,
             expand_v=config.kda_expand_v,
@@ -153,6 +176,7 @@ def _build_token_mixer(config: ModelConfig, layer_idx: int) -> nn.Module:
             conv_bias=False,
             layer_idx=layer_idx,
             norm_eps=config.norm_eps,
+            **gate_kwargs,
         )
 
     raise ValueError(
